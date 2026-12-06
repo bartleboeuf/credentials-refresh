@@ -1,0 +1,9 @@
+# Test-only relaxations for the never-crash lint policy in Cargo.toml.
+# Test code panics on failed assertions by design, and indexing known-good
+# fixtures is idiomatic in tests. Production targets keep the strict policy.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+allow-indexing-slicing-in-tests = true
+allow-print-in-tests = true
+allow-dbg-in-tests = true

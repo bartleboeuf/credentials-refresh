@@ -1,0 +1,34 @@
+# Default-deny build context. Only files required to build the broker are allowed.
+*
+
+!Dockerfile
+!.dockerignore
+!Cargo.toml
+!Cargo.lock
+!src/
+!src/**/*.rs
+
+# Explicitly never include these, even if the allowlist changes.
+.git
+.gitignore
+.env
+*.md
+SPECIFICATIONS.md
+target/
+tests/
+examples/
+fixtures/
+*.pem
+*.key
+*.crt
+.aws/
+.venv/
+__pycache__/
+*.py
+*.pyc
+pyproject.toml
+uv.lock
+
+# License notices are copied into the runtime image for binary distribution.
+!LICENSE
+!THIRD-PARTY-LICENSES.md

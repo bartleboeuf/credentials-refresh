@@ -1,0 +1,20 @@
+# gitleaks configuration for credentials-refresh.
+#
+# Keep the default rules and add a narrow allowlist for intentional fake
+# credentials used in tests.
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Known-fake test credentials and build output"
+stopwords = [
+  "EXAMPLE",
+  "secret-token",
+  "super-secret",
+  "contract-test-token",
+  "SHOULD_NOT_BE_READ",
+]
+paths = [
+  '''^target/''',
+]

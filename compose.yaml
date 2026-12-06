@@ -1,0 +1,86 @@
+# Reference integration for a Rust application using aws-config defaults.
+#
+# Enrollment (one-time):
+#   docker compose run --rm \
+#     -v "$HOME/.aws:/host-aws:ro" \
+#     credentials-broker login --from-aws-cli --profile dev \
+#     --account-id 123456789012 --role-name ReadOnlyAccess
+#
+# Or, without the AWS CLI:
+#   docker compose run --rm credentials-broker login \
+#     --sso-start-url https://example.awsapps.com/start \
+#     --sso-region eu-west-1 \
+#     --account-id 123456789012 --role-name ReadOnlyAccess
+
+services:
+  credentials-broker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: credentials-refresh:local
+    command: ["serve"]
+    user: "10001:10001"
+    init: true
+    environment:
+      CREDENTIALS_REFRESH_SSO_REGION: eu-central-1
+      CREDENTIALS_REFRESH_ACCOUNT_ID: "123456789012"
+      CREDENTIALS_REFRESH_ROLE_NAME: ReadOnlyAccess
+      CREDENTIALS_REFRESH_LOG_LEVEL: info
+      # State encryption key. Stored on the dedicated broker-key volume,
+      # separate from the state volume; 32 raw bytes, mode 0600.
+      CREDENTIALS_REFRESH_KEY_FILE: /run/secrets/credentials_refresh_key
+      # The application may run under any UID/GID. Share the per-startup
+      # token read-only with members of the broker group (GID 10001); the
+      # token is regenerated on every broker start. Use "0644" only when
+      # supplementary groups are unavailable in your environment.
+      CREDENTIALS_REFRESH_TOKEN_MODE: "0640"
+    volumes:
+      - broker-state:/var/lib/credentials-refresh
+      - broker-runtime:/run/credentials-refresh
+      # Dedicated key volume: created and owned by the broker UID, kept
+      # separate from the state volume so a copied state volume is useless.
+      - broker-key:/run/secrets
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=16m
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 64
+    mem_limit: 256m
+    cpus: 0.50
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/credentials-refresh", "healthcheck"]
+      interval: 5s
+      timeout: 2s
+      retries: 12
+
+  app:
+    # Replace with your Rust application image.
+    image: public.ecr.aws/aws-cli/aws-cli:latest
+    network_mode: service:credentials-broker
+    depends_on:
+      credentials-broker:
+        condition: service_healthy
+    # The app is free to use its own UID/GID. Grant it the broker group so it
+    # can read the 0640 token in the shared runtime volume.
+    group_add:
+      - "10001"
+    environment:
+      AWS_CONTAINER_CREDENTIALS_FULL_URI: http://127.0.0.1:9911/v1/credentials
+      AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE: /run/credentials-refresh/token
+      AWS_REGION: eu-west-3
+      AWS_DEFAULT_REGION: eu-west-3
+      # Do NOT set AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, or AWS_PROFILE.
+    command: ["sts", "get-caller-identity"]
+    volumes:
+      - broker-runtime:/run/credentials-refresh:ro
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  broker-state:
+  broker-runtime:
+  broker-key:
