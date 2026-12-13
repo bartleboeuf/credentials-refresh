@@ -9,7 +9,7 @@
 # Or, without the AWS CLI:
 #   docker compose run --rm credentials-broker login \
 #     --sso-start-url https://example.awsapps.com/start \
-#     --sso-region eu-west-1 \
+#     --sso-region eu-west-3 \
 #     --account-id 123456789012 --role-name ReadOnlyAccess
 
 services:
@@ -22,7 +22,8 @@ services:
     user: "10001:10001"
     init: true
     environment:
-      CREDENTIALS_REFRESH_SSO_REGION: eu-central-1
+      CREDENTIALS_REFRESH_SSO_REGION: eu-west-3
+      CREDENTIALS_REFRESH_SSO_START_URL: "https://example.awsapps.com/start"
       CREDENTIALS_REFRESH_ACCOUNT_ID: "123456789012"
       CREDENTIALS_REFRESH_ROLE_NAME: ReadOnlyAccess
       CREDENTIALS_REFRESH_LOG_LEVEL: info
@@ -50,6 +51,11 @@ services:
     mem_limit: 256m
     cpus: 0.50
     restart: unless-stopped
+    # The app shares this container's network namespace, so any port the app
+    # exposes must be published here, on the namespace owner. The broker
+    # endpoint itself stays on 127.0.0.1:9911 and is not published.
+    ports:
+      - "8080:8080"
     healthcheck:
       test: ["CMD", "/usr/local/bin/credentials-refresh", "healthcheck"]
       interval: 5s
@@ -57,8 +63,41 @@ services:
       retries: 12
 
   app:
-    # Replace with your Rust application image.
+    build:
+      context: .
+      dockerfile: sample-app/Dockerfile.app
+    image: credentials-refresh-example-app:local
+    container_name: caller-identity-app
+    # Share the broker's network namespace so the broker's loopback-only
+    # endpoint is reachable as 127.0.0.1:9911. Publishing ports is not
+    # allowed with network_mode; expose app ports on the broker service.
+    network_mode: service:credentials-broker
+    depends_on:
+      credentials-broker:
+        condition: service_healthy
+    # The app is free to use its own UID/GID. Grant it the broker group so it
+    # can read the 0640 token in the shared runtime volume.
+    group_add:
+      - "10001"
+    user: "10002:10002"
+    environment:
+      AWS_CONTAINER_CREDENTIALS_FULL_URI: http://127.0.0.1:9911/v1/credentials
+      AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE: /run/credentials-refresh/token
+      AWS_REGION: eu-west-3
+      AWS_DEFAULT_REGION: eu-west-3
+      # Do NOT set AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, or AWS_PROFILE.
+    volumes:
+      - broker-runtime:/run/credentials-refresh:ro
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+
+  app_aws_cli_test:
     image: public.ecr.aws/aws-cli/aws-cli:latest
+    container_name: awscli-identity-test
+    # Share the broker's network namespace so the broker's loopback-only
+    # endpoint is reachable as 127.0.0.1:9911. Publishing ports is not
+    # allowed with network_mode; expose app ports on the broker service.
     network_mode: service:credentials-broker
     depends_on:
       credentials-broker:

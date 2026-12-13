@@ -29,6 +29,11 @@ __pycache__/
 pyproject.toml
 uv.lock
 
+# Explicitly allow the separate Python example app image to build.
+!Dockerfile.app
+!app.py
+!app-requirements.txt
+
 # License notices are copied into the runtime image for binary distribution.
 !LICENSE
 !THIRD-PARTY-LICENSES.md
