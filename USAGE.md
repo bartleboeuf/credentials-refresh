@@ -15,6 +15,7 @@ scenarios. It covers every command-line parameter and environment variable.
   - [7. Corporate TLS inspection](#7-corporate-tls-inspection)
   - [8. Re-authentication and session renewal](#8-re-authentication-and-session-renewal)
   - [9. Status, health, and logout](#9-status-health-and-logout)
+  - [10. Application-scoped credentials](#10-application-scoped-credentials)
 - [Complete parameter reference](#complete-parameter-reference)
 - [Application-side configuration](#application-side-configuration)
 - [Compose security settings](#compose-security-settings)
@@ -386,9 +387,57 @@ For high-assurance offboarding, also revoke the IAM Identity Center session in
 the AWS console or through your identity administrator. Deleting a file from a
 Docker volume does not guarantee secure erasure on SSDs.
 
----
+### 10. Application-scoped credentials
 
-## Complete parameter reference
+**Best for:** untrusted application code that should not receive the full
+permission-set credentials.
+
+Create an inline scope-down policy (see `examples/scope-policies/`) and pass the
+same scope settings to `login` and `serve`:
+
+```bash
+docker compose run --rm \
+  -v "$HOME/.aws:/host-aws:ro" \
+  -v "$PWD/scope.json:/etc/credentials-refresh/scope.json:ro" \
+  credentials-broker login --from-aws-cli --profile dev \
+  --account-id 123456789012 --role-name ReadOnlyAccess \
+  --scope-mode scoped \
+  --scope-policy-file /etc/credentials-refresh/scope.json
+```
+
+Then configure the long-running broker identically:
+
+```yaml
+services:
+  credentials-broker:
+    environment:
+      CREDENTIALS_REFRESH_SCOPE_MODE: scoped
+      CREDENTIALS_REFRESH_SCOPE_POLICY_FILE: /etc/credentials-refresh/scope.json
+      CREDENTIALS_REFRESH_STS_REGION: eu-west-3
+    volumes:
+      - ./scope.json:/etc/credentials-refresh/scope.json:ro
+```
+
+The broker calls `sts:GetScopedCredentials` with the fresh source session as
+the explicit credential provider; it never uses ambient AWS credentials. The
+application receives only the scoped credential. If scoping fails, the broker
+returns `503 ScopeUnavailable` and never falls back to the source credential.
+
+The scope-down policy must allow `sts:GetCallerIdentity` for health probes.
+Do not allow `sts:AssumeRole` unless required, because scope-down policies are
+not carried into a new role session. The IAM Identity Center permission set
+must also allow `sts:GetScopedCredentials` (see
+`examples/iam/permission-set-scope-down.json`).
+
+Use `verify-scope` after enrollment to repeat the local and remote preflight:
+
+```bash
+docker compose run --rm credentials-broker verify-scope \
+  --scope-mode scoped \
+  --scope-policy-file /etc/credentials-refresh/scope.json
+```
+
+---
 
 ### `init-key`
 
@@ -417,6 +466,12 @@ state.
 | `--role-name <NAME>` | `CREDENTIALS_REFRESH_ROLE_NAME` | Profile value when importing | Permission-set role name in the target account, for example `ReadOnlyAccess`. |
 | `--state-dir <PATH>` | `CREDENTIALS_REFRESH_STATE_DIR` | `/var/lib/credentials-refresh` | Protected state directory inside the container. Keep it on the broker-only volume. |
 | `--key-file <PATH>` | `CREDENTIALS_REFRESH_KEY_FILE` | `/run/secrets/credentials_refresh_key` | 32-byte AES-256 key used to seal the state. The file must be `0600`, owned by the broker UID, and outside the state volume. |
+| `--scope-mode <none\|scoped>` | `CREDENTIALS_REFRESH_SCOPE_MODE` | `none` | Credential mechanism. `scoped` uses STS `GetScopedCredentials`; `none` preserves v0.1.0 behavior. |
+| `--scope-policy-file <PATH>` | `CREDENTIALS_REFRESH_SCOPE_POLICY_FILE` | — | Inline scope-down JSON file. Must be a regular, non-symlink file, not group/other-writable, ≤64 KiB, and ≤2048 compact bytes. Required for `scoped` unless a duration is supplied. |
+| `--scope-sts-region <REGION>` | `CREDENTIALS_REFRESH_STS_REGION` | SSO region | Regional STS endpoint. `scoped` requires a regional endpoint and rejects `--allow-global-sts`. |
+| `--allow-global-sts` | `CREDENTIALS_REFRESH_ALLOW_GLOBAL_STS` | `false` | Allow `https://sts.amazonaws.com` for `none`/`assume-role`; rejected for `scoped` and non-commercial partitions. |
+| `--scope-duration-seconds <SECONDS>` | `CREDENTIALS_REFRESH_SCOPE_DURATION_SECONDS` | Source remainder | Optional shorter scoped lifetime. Must be 1–43200 and no longer than the source remainder. |
+| `--scope-policy-arn <ARN>` | `CREDENTIALS_REFRESH_SCOPE_POLICY_ARN` | — | Reserved for mechanism B; rejected with `scoped`. |
 
 Native device login requires `--sso-start-url` and `--sso-region`. In both
 modes, the account and role must be supplied explicitly or resolved from the
@@ -441,6 +496,17 @@ HTTP endpoint and refresh loop.
 | `--refresh-at-percent <1-99>` | `CREDENTIALS_REFRESH_REFRESH_AT_PERCENT` | `70` | Refresh after this percentage of the credential lifetime has elapsed. |
 | `--min-remaining-seconds <SECONDS>` | `CREDENTIALS_REFRESH_MIN_REMAINING_SECONDS` | `600` | Force refresh when remaining lifetime is at or below this threshold; also the safety window in which credentials are never served. Must be non-negative. |
 | `--log-level <LEVEL>` | `CREDENTIALS_REFRESH_LOG_LEVEL` | `info` | One of `error`, `warn`, `info`, `debug`, `trace`. Logs never contain secret values. |
+| `--scope-mode <none\|scoped>` | `CREDENTIALS_REFRESH_SCOPE_MODE` | `none` | Credential mechanism. `scoped` uses STS `GetScopedCredentials`; `none` preserves v0.1.0 behavior. |
+| `--scope-policy-file <PATH>` | `CREDENTIALS_REFRESH_SCOPE_POLICY_FILE` | — | Inline scope-down JSON file. Required for `scoped` unless a duration is supplied. |
+| `--scope-sts-region <REGION>` | `CREDENTIALS_REFRESH_STS_REGION` | SSO region | Regional STS endpoint. `scoped` requires a regional endpoint and rejects `--allow-global-sts`. |
+| `--allow-global-sts` | `CREDENTIALS_REFRESH_ALLOW_GLOBAL_STS` | `false` | Allow `https://sts.amazonaws.com` for `none`/`assume-role`; rejected for `scoped` and non-commercial partitions. |
+| `--scope-duration-seconds <SECONDS>` | `CREDENTIALS_REFRESH_SCOPE_DURATION_SECONDS` | Source remainder | Optional shorter scoped lifetime. Must be 1–43200 and no longer than the source remainder. |
+| `--scope-policy-arn <ARN>` | `CREDENTIALS_REFRESH_SCOPE_POLICY_ARN` | — | Reserved for mechanism B; rejected with `scoped`. |
+
+The scope configuration is validated locally before any AWS call. `login`
+performs one real scope-down and fails non-zero if it cannot succeed. `serve`
+compares a non-secret scope fingerprint with the one recorded at login and
+refuses to start on mismatch.
 
 The token mode accepts common octal spellings such as `0644`, `644`, or `0o644`.
 Writable or unsupported modes such as `0666`, malformed values, and symbolic
@@ -458,6 +524,28 @@ prints secrets.
 | `--json` | — | `false` | Emit a JSON object suitable for scripts. `access_token_expires_at` is an RFC 3339 UTC string. |
 | `--state-dir <PATH>` | `CREDENTIALS_REFRESH_STATE_DIR` | `/var/lib/credentials-refresh` | State directory to inspect. |
 | `--key-file <PATH>` | `CREDENTIALS_REFRESH_KEY_FILE` | `/run/secrets/credentials_refresh_key` | Key used to decrypt the state for status inspection. |
+| `--scope-mode <none\|scoped>` | `CREDENTIALS_REFRESH_SCOPE_MODE` | `none` | Scope configuration to report. The offline `status` command cannot read the running broker's policy; pass the same scope flags used by `serve` to see effective metadata. |
+| `--scope-policy-file <PATH>` | `CREDENTIALS_REFRESH_SCOPE_POLICY_FILE` | — | Scope policy file to report (hash, size, source only). |
+| `--scope-sts-region <REGION>` | `CREDENTIALS_REFRESH_STS_REGION` | SSO region | STS region to report. |
+
+### `verify-scope`
+
+Run local and remote validation of the scope-down configuration against the
+enrolled session. It obtains source credentials, performs one real
+`GetScopedCredentials` call, validates the response, then calls
+`GetCallerIdentity` with the scoped credential. It prints only non-secret
+metadata and never prints credential values or the policy body.
+
+| CLI flag | Environment variable | Default | Description |
+|---|---|---|---|
+| `--state-dir <PATH>` | `CREDENTIALS_REFRESH_STATE_DIR` | `/var/lib/credentials-refresh` | State directory to load. |
+| `--key-file <PATH>` | `CREDENTIALS_REFRESH_KEY_FILE` | `/run/secrets/credentials_refresh_key` | Key used to decrypt the state. |
+| `--scope-mode scoped` | `CREDENTIALS_REFRESH_SCOPE_MODE` | `none` | Must be `scoped`. |
+| `--scope-policy-file <PATH>` | `CREDENTIALS_REFRESH_SCOPE_POLICY_FILE` | — | Scope policy file; must match the fingerprint recorded at login. |
+| `--scope-sts-region <REGION>` | `CREDENTIALS_REFRESH_STS_REGION` | SSO region | Regional STS endpoint. |
+| `--scope-duration-seconds <SECONDS>` | `CREDENTIALS_REFRESH_SCOPE_DURATION_SECONDS` | Source remainder | Optional shorter scoped lifetime. |
+
+Exit code is `0` only when the scope-down and identity checks succeed.
 
 ### `logout`
 
@@ -507,6 +595,8 @@ Do not set any of the following in the application container:
   credentials can take precedence over the container provider and bypass the
   intended flow.
 - `AWS_PROFILE`: profile-based configuration can alter provider selection.
+- `AWS_CONTAINER_CREDENTIALS_RELATIVE_URI`: the broker exposes a full URI, not
+  an ECS relative URI.
 - `AWS_CONTAINER_AUTHORIZATION_TOKEN`: use the file form so the token is not
   exposed as a container environment value.
 

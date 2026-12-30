@@ -20,6 +20,7 @@ the same code runs locally and on Lambda, ECS, or EKS.
 | No AWS configuration in the application image | Mounting `~/.aws` into the application |
 | A loopback-only, token-authenticated endpoint | Publishing a credential service on the host or LAN |
 | A hardened, shell-less broker image | A general-purpose container with a package manager or AWS CLI |
+| Optional scope-down to a narrow, operator-supplied policy | Giving the application the full permission-set credential |
 
 > **Disclaimer:** this is an independent, personal MVP project. It is **not an
 > official AWS project**, is not affiliated with or endorsed by Amazon Web
@@ -214,6 +215,42 @@ not protect against a live host compromise, because the broker must read both
 the key and the sealed state.
 
 ## Quick start
+
+### Scope down the application credentials (optional)
+
+By default the broker delivers the full IAM Identity Center permission-set
+credentials. To narrow what the application receives, create a policy file and
+pass the same scope configuration to both `login` and `serve`:
+
+```bash
+cat > scope.json <<'JSON'
+{
+  "Version": "2012-10-17",
+  "Statement": [{
+    "Effect": "Allow",
+    "Action": ["sts:GetCallerIdentity", "s3:GetObject"],
+    "Resource": "*"
+  }]
+}
+JSON
+
+docker compose run --rm \
+  -v "$HOME/.aws:/host-aws:ro" \
+  -v "$PWD/scope.json:/etc/credentials-refresh/scope.json:ro" \
+  credentials-broker login --from-aws-cli --profile dev \
+  --account-id 123456789012 --role-name ReadOnlyAccess \
+  --scope-mode scoped \
+  --scope-policy-file /etc/credentials-refresh/scope.json
+
+docker compose up
+```
+
+Set the matching `CREDENTIALS_REFRESH_SCOPE_MODE`,
+`CREDENTIALS_REFRESH_SCOPE_POLICY_FILE`, and policy mount in `compose.yaml`.
+The broker uses `GetScopedCredentials` with the fresh source session and never
+falls back to the unscoped credential. `login` fails non-zero if the policy or
+IAM/STS configuration is invalid, so misconfiguration is caught before the
+broker starts. Use `verify-scope` to repeat the preflight without re-enrolling.
 
 ### Prerequisites
 

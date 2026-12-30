@@ -5,6 +5,7 @@ use std::path::PathBuf;
 
 use clap::Args;
 
+use crate::scoping::{ScopeConfig, ScopeError, ScopeMechanism, ScopePolicy};
 use crate::security::{SecurityError, default_listen_addr, parse_loopback_addr};
 
 pub const DEFAULT_TOKEN_MODE: u32 = 0o600;
@@ -22,6 +23,7 @@ pub struct Config {
     pub account_id: String,
     pub role_name: String,
     pub refresh: RefreshPolicy,
+    pub scope: ScopeConfig,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -41,6 +43,134 @@ impl Default for RefreshPolicy {
             max_sleep_secs: 300,
         }
     }
+}
+
+#[derive(Clone, Debug, Default, Args)]
+pub struct ScopeArgs {
+    /// Credential scope mechanism. `scoped` uses STS `GetScopedCredentials`.
+    #[arg(
+        long,
+        env = "CREDENTIALS_REFRESH_SCOPE_MODE",
+        default_value = "none",
+        value_parser = ["none", "scoped"]
+    )]
+    pub scope_mode: String,
+
+    /// Inline scope-down policy JSON file.
+    #[arg(long, env = "CREDENTIALS_REFRESH_SCOPE_POLICY_FILE")]
+    pub scope_policy_file: Option<PathBuf>,
+
+    /// Managed policy ARN (mechanism B only; rejected for `scoped`).
+    #[arg(long, env = "CREDENTIALS_REFRESH_SCOPE_POLICY_ARN")]
+    pub scope_policy_arn: Vec<String>,
+
+    /// STS region for scope-down. Defaults to the SSO region.
+    #[arg(long, env = "CREDENTIALS_REFRESH_STS_REGION")]
+    pub scope_sts_region: Option<String>,
+
+    /// Allow the STS global endpoint outside scoped mode.
+    #[arg(long, env = "CREDENTIALS_REFRESH_ALLOW_GLOBAL_STS")]
+    pub allow_global_sts: bool,
+
+    /// Scoped credential lifetime in seconds. Defaults to the source remainder.
+    #[arg(long, env = "CREDENTIALS_REFRESH_SCOPE_DURATION_SECONDS")]
+    pub scope_duration_seconds: Option<i32>,
+}
+
+impl ScopeArgs {
+    pub fn resolve(&self, sso_region: &str) -> Result<ScopeConfig, ConfigError> {
+        let mechanism = match self.scope_mode.as_str() {
+            "" | "none" => ScopeMechanism::None,
+            "scoped" => ScopeMechanism::Scoped,
+            _ => {
+                return Err(ConfigError::Invalid(
+                    "scope-mode must be `none` or `scoped`".into(),
+                ));
+            }
+        };
+        let sts_region = self
+            .scope_sts_region
+            .clone()
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| sso_region.to_owned());
+        // `serve` fills an empty SSO region from persisted state after this
+        // constructor runs; validate the final region in validate_for_serve.
+        if !sts_region.is_empty() && !is_valid_region(&sts_region) {
+            return Err(ConfigError::Invalid(format!(
+                "invalid STS region `{sts_region}`"
+            )));
+        }
+        if self.allow_global_sts
+            && (sts_region.starts_with("us-gov-")
+                || sts_region.starts_with("cn-")
+                || sts_region.starts_with("us-iso-")
+                || sts_region.starts_with("eu-isoe-")
+                || sts_region.starts_with("eusc-"))
+        {
+            return Err(ConfigError::Invalid(
+                "the STS global endpoint is not valid in this partition".into(),
+            ));
+        }
+
+        let policy = match &self.scope_policy_file {
+            Some(path) => Some(ScopePolicy::from_file(path).map_err(ConfigError::from)?),
+            None => None,
+        };
+        if !self.scope_policy_arn.is_empty() {
+            if mechanism != ScopeMechanism::Scoped {
+                return Err(ConfigError::Invalid(
+                    "managed policy ARNs are only valid with a scoped mechanism".into(),
+                ));
+            }
+            return Err(ConfigError::from(ScopeError::ManagedPolicyUnsupported));
+        }
+        if mechanism == ScopeMechanism::None && self.scope_duration_seconds.is_some() {
+            return Err(ConfigError::Invalid(
+                "scope duration requires --scope-mode scoped".into(),
+            ));
+        }
+        let config = ScopeConfig {
+            mechanism,
+            policy,
+            sts_region,
+            allow_global_sts: self.allow_global_sts,
+            duration_seconds: self.scope_duration_seconds,
+        };
+        Ok(config)
+    }
+
+    /// Validate file/mode/region inputs that do not depend on persisted SSO
+    /// state. Called before any enrollment network traffic.
+    pub fn validate_local(&self, sso_region: &str) -> Result<(), ConfigError> {
+        let config = self.resolve(sso_region)?;
+        if config.mechanism == ScopeMechanism::Scoped
+            && config.policy.is_none()
+            && config.duration_seconds.is_none()
+        {
+            return Err(ConfigError::Invalid(
+                "scope mode scoped requires an inline policy or duration".into(),
+            ));
+        }
+        config.validate_local()?;
+        Ok(())
+    }
+}
+
+fn is_valid_region(region: &str) -> bool {
+    let mut parts: Vec<&str> = region.split('-').collect();
+    let Some(number) = parts.pop() else {
+        return false;
+    };
+    parts.len() >= 2
+        && !number.is_empty()
+        && number.bytes().all(|b| b.is_ascii_digit())
+        && parts.iter().all(|part| {
+            !part.is_empty()
+                && part
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        })
+        && region != "aws-global"
 }
 
 #[derive(Clone, Debug, Args)]
@@ -112,6 +242,9 @@ pub struct ServeArgs {
     /// Log level: error, warn, info, debug, trace.
     #[arg(long, env = "CREDENTIALS_REFRESH_LOG_LEVEL", default_value = "info")]
     pub log_level: String,
+
+    #[command(flatten)]
+    pub scope: ScopeArgs,
 }
 
 impl Config {
@@ -131,6 +264,9 @@ impl Config {
             ));
         }
         let token_mode = parse_token_mode(&args.token_mode)?;
+        let sso_region = args.sso_region.as_deref().unwrap_or_default();
+        let scope = args.scope.resolve(sso_region)?;
+        args.scope.validate_local(sso_region)?;
 
         Ok(Self {
             listen,
@@ -147,6 +283,7 @@ impl Config {
                 min_remaining_seconds: args.min_remaining_seconds,
                 ..RefreshPolicy::default()
             },
+            scope,
         })
     }
 
@@ -164,6 +301,11 @@ impl Config {
         if self.role_name.is_empty() {
             self.role_name.clone_from(&stored.role_name);
         }
+        if self.scope.sts_region.is_empty()
+            || (self.scope.sts_region == stored.sso_region && self.sso_region.is_empty())
+        {
+            self.scope.sts_region.clone_from(&stored.sso_region);
+        }
     }
 
     pub fn validate_for_serve(&self) -> Result<(), ConfigError> {
@@ -172,6 +314,18 @@ impl Config {
                 "sso_region, account_id, and role_name must be configured (run `login` first)"
                     .into(),
             ));
+        }
+        self.scope.validate()?;
+        if self.scope.sts_region.is_empty() {
+            return Err(ConfigError::Invalid(
+                "STS region must be configured (use --scope-sts-region or login state)".into(),
+            ));
+        }
+        if !is_valid_region(&self.scope.sts_region) {
+            return Err(ConfigError::Invalid(format!(
+                "invalid STS region `{}`",
+                self.scope.sts_region
+            )));
         }
         Ok(())
     }
@@ -183,6 +337,8 @@ pub enum ConfigError {
     Invalid(String),
     #[error("security error: {0}")]
     Security(#[from] SecurityError),
+    #[error("scope configuration error: {0}")]
+    Scope(#[from] ScopeError),
 }
 
 /// Parse and validate the endpoint-token file mode.
@@ -224,6 +380,7 @@ mod tests {
             refresh_at_percent: 70,
             min_remaining_seconds: 600,
             log_level: "info".into(),
+            scope: ScopeArgs::default(),
         };
         let config = Config::from_serve_args(&args).unwrap();
         assert_eq!(config.listen, default_listen_addr());
@@ -245,6 +402,7 @@ mod tests {
             refresh_at_percent: 70,
             min_remaining_seconds: 600,
             log_level: "info".into(),
+            scope: ScopeArgs::default(),
         };
         assert!(Config::from_serve_args(&args).is_err());
     }
@@ -263,8 +421,72 @@ mod tests {
             refresh_at_percent: 100,
             min_remaining_seconds: 600,
             log_level: "info".into(),
+            scope: ScopeArgs::default(),
         };
         assert!(Config::from_serve_args(&args).is_err());
+    }
+
+    #[test]
+    fn scoped_mode_requires_policy_or_duration_and_regional_sts() {
+        let mut args = ScopeArgs {
+            scope_mode: "scoped".into(),
+            ..ScopeArgs::default()
+        };
+        assert!(args.validate_local("eu-west-3").is_err());
+
+        args.scope_duration_seconds = Some(300);
+        let config = args.resolve("eu-west-3").unwrap();
+        assert!(config.is_enabled());
+        assert_eq!(config.sts_region, "eu-west-3");
+        assert_eq!(config.duration_seconds, Some(300));
+
+        args.allow_global_sts = true;
+        assert!(args.validate_local("eu-west-3").is_err());
+        args.allow_global_sts = false;
+
+        args.scope_sts_region = Some("not-a-region".into());
+        assert!(args.validate_local("eu-west-3").is_err());
+    }
+
+    #[test]
+    fn none_mode_rejects_scope_inputs() {
+        let args = ScopeArgs {
+            scope_policy_file: Some(PathBuf::from("/tmp/scope.json")),
+            ..ScopeArgs::default()
+        };
+        assert!(args.resolve("eu-west-3").is_err());
+
+        let args = ScopeArgs {
+            scope_duration_seconds: Some(300),
+            ..ScopeArgs::default()
+        };
+        assert!(args.resolve("eu-west-3").is_err());
+    }
+
+    #[test]
+    fn scoped_mode_rejects_managed_policy_arns() {
+        let args = ScopeArgs {
+            scope_mode: "scoped".into(),
+            scope_policy_arn: vec!["arn:aws:iam::123456789012:policy/app".into()],
+            ..ScopeArgs::default()
+        };
+        assert!(matches!(
+            args.resolve("eu-west-3"),
+            Err(ConfigError::Scope(
+                crate::scoping::ScopeError::ManagedPolicyUnsupported
+            ))
+        ));
+    }
+
+    #[test]
+    fn none_mode_allows_global_sts_flag_without_scoping() {
+        let args = ScopeArgs {
+            allow_global_sts: true,
+            ..ScopeArgs::default()
+        };
+        let config = args.resolve("eu-west-3").unwrap();
+        assert!(!config.is_enabled());
+        assert!(config.allow_global_sts);
     }
 
     #[test]

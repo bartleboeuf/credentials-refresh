@@ -27,6 +27,15 @@ services:
       CREDENTIALS_REFRESH_ACCOUNT_ID: "123456789012"
       CREDENTIALS_REFRESH_ROLE_NAME: ReadOnlyAccess
       CREDENTIALS_REFRESH_LOG_LEVEL: info
+      # Optional: scope down the credentials delivered to the application.
+      # Enable only after running `login` with the same policy and then
+      # mounting the identical, read-only policy file below. The broker
+      # validates the file at startup and refuses to serve unscoped credentials
+      # if scoping fails.
+      # CREDENTIALS_REFRESH_SCOPE_MODE: scoped
+      # CREDENTIALS_REFRESH_SCOPE_POLICY_FILE: /etc/credentials-refresh/scope.json
+      # CREDENTIALS_REFRESH_STS_REGION: eu-west-3
+      # CREDENTIALS_REFRESH_SCOPE_DURATION_SECONDS: "3600"
       # State encryption key. Stored on the dedicated broker-key volume,
       # separate from the state volume; 32 raw bytes, mode 0600.
       CREDENTIALS_REFRESH_KEY_FILE: /run/secrets/credentials_refresh_key
@@ -41,6 +50,11 @@ services:
       # Dedicated key volume: created and owned by the broker UID, kept
       # separate from the state volume so a copied state volume is useless.
       - broker-key:/run/secrets
+      # Read-only scope-down policy. Required only when
+      # CREDENTIALS_REFRESH_SCOPE_MODE=scoped. Must be readable by UID 10001
+      # and not group/other-writable. Use the same file for `login` and
+      # `serve`.
+      # - ./examples/scope-policies/s3-prefix-sqs-queue.json:/etc/credentials-refresh/scope.json:ro
     read_only: true
     tmpfs:
       - /tmp:rw,noexec,nosuid,nodev,size=16m
@@ -64,8 +78,8 @@ services:
 
   app:
     build:
-      context: .
-      dockerfile: sample-app/Dockerfile.app
+      context: sample-app/
+      dockerfile: Dockerfile.app
     image: credentials-refresh-example-app:local
     container_name: caller-identity-app
     # Share the broker's network namespace so the broker's loopback-only

@@ -1,6 +1,6 @@
 [package]
 name = "credentials-refresh"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 readme = "README.md"
 rust-version = "1.100.1"
@@ -14,6 +14,8 @@ publish = false
 aws-lc-rs = "1"
 aws-sdk-sso = { version = "1", default-features = false, features = ["behavior-version-latest", "rt-tokio", "default-https-client"] }
 aws-sdk-ssooidc = { version = "1", default-features = false, features = ["behavior-version-latest", "rt-tokio", "default-https-client"] }
+aws-sdk-sts = { version = "1", default-features = false, features = ["behavior-version-latest", "rt-tokio", "default-https-client"] }
+aws-credential-types = "1"
 aws-smithy-runtime-api = "1"
 aws-smithy-types = "1"
 base64 = "0.23"
@@ -39,6 +41,7 @@ zeroize = { version = "1", features = ["derive"] }
 [dev-dependencies]
 aws-config = { version = "1", features = ["behavior-version-latest", "rt-tokio", "default-https-client"] }
 aws-credential-types = "1"
+http = "1"
 proptest = "1.12.0"
 tempfile = "3"
 

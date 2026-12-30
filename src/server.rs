@@ -24,6 +24,7 @@ use tracing::{debug, info, warn};
 
 use crate::config::Config;
 use crate::models::{ContainerCredentialsResponse, LifecycleState};
+use crate::scoping::ScopeMetadata;
 use crate::security::{host_is_allowed, tokens_equal};
 use crate::session::SessionManager;
 
@@ -41,6 +42,7 @@ enum AuditOutcome {
     RefreshInProgress,
     Degraded,
     UpstreamUnavailable,
+    ScopeDownFailed,
     SerializationFailed,
 }
 
@@ -56,6 +58,7 @@ impl AuditOutcome {
             Self::RefreshInProgress => "refresh_in_progress",
             Self::Degraded => "degraded",
             Self::UpstreamUnavailable => "upstream_unavailable",
+            Self::ScopeDownFailed => "scope_down_failed",
             Self::SerializationFailed => "serialization_failed",
         }
     }
@@ -83,18 +86,21 @@ pub struct Server {
     endpoint_token: Arc<String>,
     account_id: Option<String>,
     role_name: Option<String>,
+    scope: Option<ScopeMetadata>,
 }
 
 impl Server {
     pub fn new(config: Arc<Config>, session: Arc<SessionManager>, endpoint_token: String) -> Self {
         let account_id = Some(config.account_id.clone()).filter(|v| !v.is_empty());
         let role_name = Some(config.role_name.clone()).filter(|v| !v.is_empty());
+        let scope = config.scope.metadata_for_server();
         Self {
             config,
             session,
             endpoint_token: Arc::new(endpoint_token),
             account_id,
             role_name,
+            scope,
         }
     }
 
@@ -194,6 +200,15 @@ impl Server {
             account_id = self.account_id.as_deref(),
             role_name = self.role_name.as_deref(),
             credential_expiration = expiration,
+            scope_mode = self.scope.as_ref().map(|scope| scope.mode),
+            scope_policy_sha256 = self
+                .scope
+                .as_ref()
+                .and_then(|scope| scope.policy_sha256.as_deref()),
+            scope_applied = self
+                .scope
+                .as_ref()
+                .is_some_and(|scope| scope.mode == "scoped"),
             "credential request"
         );
     }
@@ -252,10 +267,15 @@ impl Server {
         }
 
         let state = self.session.lifecycle_state().await;
+        let scope_failed = self.session.last_scope_failure().await;
         let Some(credentials) = credentials else {
-            let outcome = AuditOutcome::from_lifecycle(state);
+            let outcome = if scope_failed {
+                AuditOutcome::ScopeDownFailed
+            } else {
+                AuditOutcome::from_lifecycle(state)
+            };
             return CredentialResult {
-                response: service_unavailable(state),
+                response: service_unavailable(state, scope_failed),
                 outcome,
                 expiration: None,
             };
@@ -266,7 +286,7 @@ impl Server {
         ) {
             warn!("refusing to serve credentials inside the safety window");
             return CredentialResult {
-                response: service_unavailable(state),
+                response: service_unavailable(state, scope_failed),
                 outcome: AuditOutcome::SafetyWindow,
                 expiration: None,
             };
@@ -278,7 +298,7 @@ impl Server {
                 .unwrap_or_else(|_| credentials.expiration.to_string()),
             Err(_) => {
                 return CredentialResult {
-                    response: service_unavailable(state),
+                    response: service_unavailable(state, scope_failed),
                     outcome: AuditOutcome::UpstreamUnavailable,
                     expiration: None,
                 };
@@ -328,12 +348,16 @@ fn unauthorized() -> Response<Body> {
     json_response(StatusCode::UNAUTHORIZED, "{\"error\":\"Unauthorized\"}")
 }
 
-fn service_unavailable(state: LifecycleState) -> Response<Body> {
-    let code = match state {
-        LifecycleState::ReauthRequired => "ReauthenticationRequired",
-        LifecycleState::Refreshing => "RefreshInProgress",
-        LifecycleState::Unauthenticated => "Unauthenticated",
-        _ => "UpstreamUnavailable",
+fn service_unavailable(state: LifecycleState, scope_failed: bool) -> Response<Body> {
+    let code = if scope_failed {
+        "ScopeUnavailable"
+    } else {
+        match state {
+            LifecycleState::ReauthRequired => "ReauthenticationRequired",
+            LifecycleState::Refreshing => "RefreshInProgress",
+            LifecycleState::Unauthenticated => "Unauthenticated",
+            _ => "UpstreamUnavailable",
+        }
     };
     let body = format!("{{\"error\":\"{code}\"}}");
     json_response(StatusCode::SERVICE_UNAVAILABLE, &body)
@@ -445,11 +469,15 @@ mod tests {
             account_id: "123456789012".into(),
             role_name: "ReadOnlyAccess".into(),
             refresh: crate::config::RefreshPolicy::default(),
+            scope: crate::scoping::ScopeConfig::none("eu-west-1"),
         };
         let session = SessionManager::new(
             crate::state::StateStore::new("/tmp/state", "/tmp/state.key"),
             "eu-west-1",
             "https://example.awsapps.com/start",
+            std::sync::Arc::new(crate::scoping::CredentialScoper::new(
+                crate::scoping::ScopeConfig::none("eu-west-1"),
+            )),
         );
         let server = Server::new(Arc::new(config), session, "token".into());
         let (_tx, rx) = watch::channel(false);
@@ -488,11 +516,15 @@ mod tests {
             account_id: "123456789012".into(),
             role_name: "ReadOnlyAccess".into(),
             refresh: crate::config::RefreshPolicy::default(),
+            scope: crate::scoping::ScopeConfig::none("eu-west-1"),
         };
         let session = SessionManager::new(
             crate::state::StateStore::new("/tmp/state", "/tmp/state.key"),
             "eu-west-1",
             "https://example.awsapps.com/start",
+            std::sync::Arc::new(crate::scoping::CredentialScoper::new(
+                crate::scoping::ScopeConfig::none("eu-west-1"),
+            )),
         );
         session.install_test_credentials(credentials).await;
         let server = Server::new(Arc::new(config), session, token.to_owned());
@@ -654,6 +686,114 @@ mod tests {
         assert!(!response.contains("Server:"));
     }
 
+    #[tokio::test]
+    async fn scope_failure_returns_scope_unavailable_without_secret_leak() {
+        let (addr, _tx, session) = start_test_server_with_session("secret-token").await;
+        session.install_test_scope_failure().await;
+        let response = raw_request(
+            addr,
+            "GET /v1/credentials HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: secret-token\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(response.starts_with("HTTP/1.1 503"));
+        assert!(response.contains("ScopeUnavailable"));
+        assert!(
+            response
+                .to_ascii_lowercase()
+                .contains("cache-control: no-store")
+        );
+        assert!(!response.contains("ASIAEXAMPLE"));
+        assert!(!response.contains("secret"));
+    }
+
+    #[tokio::test]
+    async fn status_reports_scope_metadata_without_policy_body() {
+        let policy = crate::scoping::ScopePolicy::parse(
+            r#"{"Version":"2012-10-17","Statement":{"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::bucket/*"}}"#,
+        )
+        .unwrap();
+        let scope = crate::scoping::ScopeConfig {
+            mechanism: crate::scoping::ScopeMechanism::Scoped,
+            policy: Some(policy),
+            sts_region: "eu-west-3".into(),
+            allow_global_sts: false,
+            duration_seconds: None,
+        };
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        let config = Config {
+            listen: addr,
+            state_dir: "/tmp/state".into(),
+            runtime_dir: "/tmp/runtime".into(),
+            key_file: "/tmp/state.key".into(),
+            token_mode: 0o600,
+            sso_region: "eu-west-1".into(),
+            start_url: "https://example.awsapps.com/start".into(),
+            account_id: "123456789012".into(),
+            role_name: "ReadOnlyAccess".into(),
+            refresh: crate::config::RefreshPolicy::default(),
+            scope,
+        };
+        let session = SessionManager::new(
+            crate::state::StateStore::new("/tmp/state", "/tmp/state.key"),
+            "eu-west-1",
+            "https://example.awsapps.com/start",
+            std::sync::Arc::new(crate::scoping::CredentialScoper::new(config.scope.clone())),
+        );
+        session.install_test_credentials(test_credentials()).await;
+        let server = Server::new(Arc::new(config), session, "secret-token".into());
+        let (_tx, rx) = watch::channel(false);
+        tokio::spawn(async move { server.run(rx).await });
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+        let response = raw_request(
+            addr,
+            "GET /v1/status HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: secret-token\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(response.starts_with("HTTP/1.1 200"));
+        let body = response.split("\r\n\r\n").nth(1).unwrap();
+        assert!(body.contains("\"mode\":\"scoped\""));
+        assert!(body.contains("\"policy_sha256\""));
+        assert!(body.contains("\"sts_region\":\"eu-west-3\""));
+        assert!(!body.contains("s3:GetObject"));
+        assert!(!body.contains("arn:aws:s3:::bucket/*"));
+    }
+
+    async fn start_test_server_with_session(
+        token: &str,
+    ) -> (SocketAddr, watch::Sender<bool>, Arc<SessionManager>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        let config = Config {
+            listen: addr,
+            state_dir: "/tmp/state".into(),
+            runtime_dir: "/tmp/runtime".into(),
+            key_file: "/tmp/state.key".into(),
+            token_mode: 0o600,
+            sso_region: "eu-west-1".into(),
+            start_url: "https://example.awsapps.com/start".into(),
+            account_id: "123456789012".into(),
+            role_name: "ReadOnlyAccess".into(),
+            refresh: crate::config::RefreshPolicy::default(),
+            scope: crate::scoping::ScopeConfig::none("eu-west-1"),
+        };
+        let session = SessionManager::new(
+            crate::state::StateStore::new("/tmp/state", "/tmp/state.key"),
+            "eu-west-1",
+            "https://example.awsapps.com/start",
+            std::sync::Arc::new(crate::scoping::CredentialScoper::new(
+                crate::scoping::ScopeConfig::none("eu-west-1"),
+            )),
+        );
+        let server = Server::new(Arc::new(config), Arc::clone(&session), token.to_owned());
+        let (tx, rx) = watch::channel(false);
+        tokio::spawn(async move { server.run(rx).await });
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        (addr, tx, session)
+    }
     proptest::proptest! {
         #[test]
         fn token_access_from_mode_never_panics(mode in 0_u32..=0o777) {

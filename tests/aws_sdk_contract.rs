@@ -11,13 +11,16 @@
     reason = "integration test asserts on SDK-provided fixtures"
 )]
 
+use std::future::Future;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
 use aws_credential_types::provider::ProvideCredentials;
 use credentials_refresh::config::{Config, RefreshPolicy};
 use credentials_refresh::models::{RoleCredentials, SecretString};
+use credentials_refresh::scoping::{ScopeConfig, ScopeDown, ScopeError, ScopeMetadata};
 use credentials_refresh::server::Server;
 use credentials_refresh::session::SessionManager;
 use credentials_refresh::state::StateStore;
@@ -64,6 +67,21 @@ async fn start_broker(
     token: &str,
     credentials: RoleCredentials,
 ) -> (SocketAddr, watch::Sender<bool>, Arc<SessionManager>) {
+    start_broker_with_scoper(
+        token,
+        credentials,
+        Arc::new(credentials_refresh::scoping::CredentialScoper::new(
+            ScopeConfig::none("eu-west-1"),
+        )),
+    )
+    .await
+}
+
+async fn start_broker_with_scoper(
+    token: &str,
+    credentials: RoleCredentials,
+    scoper: Arc<dyn ScopeDown>,
+) -> (SocketAddr, watch::Sender<bool>, Arc<SessionManager>) {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     drop(listener);
@@ -79,11 +97,13 @@ async fn start_broker(
         account_id: "123456789012".into(),
         role_name: "ReadOnlyAccess".into(),
         refresh: RefreshPolicy::default(),
+        scope: ScopeConfig::none("eu-west-1"),
     };
     let session = SessionManager::new(
         StateStore::new("/tmp/state", "/tmp/state.key"),
         "eu-west-1",
         "https://example.awsapps.com/start",
+        scoper,
     );
     session.install_test_credentials(credentials).await;
     let server = Server::new(Arc::new(config), Arc::clone(&session), token.to_owned());
@@ -104,10 +124,40 @@ fn test_credentials(expiration: i64) -> RoleCredentials {
     }
 }
 
-#[tokio::test]
-async fn sdk_default_chain_uses_container_provider() {
-    let _lock = ENV_LOCK.lock().await;
-    let _env = EnvGuard::set(&[
+struct ScopedMock {
+    delivered: RoleCredentials,
+}
+
+impl ScopeDown for ScopedMock {
+    fn is_enabled(&self) -> bool {
+        true
+    }
+
+    fn metadata(&self) -> Option<ScopeMetadata> {
+        Some(ScopeMetadata {
+            mode: "scoped",
+            policy_source: Some("/etc/credentials-refresh/scope.json".into()),
+            policy_sha256: Some("abc123def456".into()),
+            policy_bytes: Some(42),
+            managed_policy_arns: Vec::new(),
+            sts_region: "eu-west-3".into(),
+            scoped_policies_count: Some(1),
+            source_session_expires_at: None,
+            last_scope_error: None,
+        })
+    }
+
+    fn scope<'a>(
+        &'a self,
+        _source: &'a RoleCredentials,
+    ) -> Pin<Box<dyn Future<Output = Result<RoleCredentials, ScopeError>> + Send + 'a>> {
+        let delivered = self.delivered.clone();
+        Box::pin(async move { Ok(delivered) })
+    }
+}
+
+fn clear_aws_env() -> EnvGuard {
+    EnvGuard::set(&[
         ("AWS_ACCESS_KEY_ID", None),
         ("AWS_SECRET_ACCESS_KEY", None),
         ("AWS_SESSION_TOKEN", None),
@@ -118,17 +168,15 @@ async fn sdk_default_chain_uses_container_provider() {
             Some("/nonexistent/aws-credentials"),
         ),
         ("AWS_EC2_METADATA_DISABLED", Some("true")),
-    ]);
+    ])
+}
 
-    let token_dir = tempfile::tempdir().unwrap();
-    let token_path = token_dir.path().join("token");
-    std::fs::write(&token_path, "contract-test-token").unwrap();
-
-    let now = time::OffsetDateTime::now_utc().unix_timestamp();
-    let (addr, _shutdown, _session) =
-        start_broker("contract-test-token", test_credentials(now + 3600)).await;
-
-    let _env2 = EnvGuard::set(&[
+fn container_env(addr: SocketAddr, token_path: &std::path::Path) -> EnvGuard {
+    EnvGuard::set(&[
+        ("AWS_ACCESS_KEY_ID", None),
+        ("AWS_SECRET_ACCESS_KEY", None),
+        ("AWS_SESSION_TOKEN", None),
+        ("AWS_PROFILE", None),
         (
             "AWS_CONTAINER_CREDENTIALS_FULL_URI",
             Some(&format!("http://127.0.0.1:{}/v1/credentials", addr.port())),
@@ -138,7 +186,21 @@ async fn sdk_default_chain_uses_container_provider() {
             Some(token_path.to_str().unwrap()),
         ),
         ("AWS_REGION", Some("eu-west-1")),
-    ]);
+    ])
+}
+
+#[tokio::test]
+async fn sdk_default_chain_uses_container_provider() {
+    let _lock = ENV_LOCK.lock().await;
+    let _env = clear_aws_env();
+    let token_dir = tempfile::tempdir().unwrap();
+    let token_path = token_dir.path().join("token");
+    std::fs::write(&token_path, "contract-test-token").unwrap();
+
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
+    let (addr, _shutdown, _session) =
+        start_broker("contract-test-token", test_credentials(now + 3600)).await;
+    let _env2 = container_env(addr, &token_path);
 
     let sdk_config = aws_config::load_defaults(aws_config::BehaviorVersion::latest()).await;
     let provider = sdk_config
@@ -154,39 +216,15 @@ async fn sdk_default_chain_uses_container_provider() {
 #[tokio::test]
 async fn sdk_refreshes_after_expiration_without_restart() {
     let _lock = ENV_LOCK.lock().await;
-    let _env = EnvGuard::set(&[
-        ("AWS_ACCESS_KEY_ID", None),
-        ("AWS_SECRET_ACCESS_KEY", None),
-        ("AWS_SESSION_TOKEN", None),
-        ("AWS_PROFILE", None),
-        ("AWS_CONFIG_FILE", Some("/nonexistent/aws-config")),
-        (
-            "AWS_SHARED_CREDENTIALS_FILE",
-            Some("/nonexistent/aws-credentials"),
-        ),
-        ("AWS_EC2_METADATA_DISABLED", Some("true")),
-    ]);
-
+    let _env = clear_aws_env();
     let token_dir = tempfile::tempdir().unwrap();
     let token_path = token_dir.path().join("token");
     std::fs::write(&token_path, "contract-test-token").unwrap();
 
     let now = time::OffsetDateTime::now_utc().unix_timestamp();
-    // First credentials expire quickly, but outside the broker safety window.
     let (addr, _shutdown, _session) =
         start_broker("contract-test-token", test_credentials(now + 700)).await;
-
-    let _env2 = EnvGuard::set(&[
-        (
-            "AWS_CONTAINER_CREDENTIALS_FULL_URI",
-            Some(&format!("http://127.0.0.1:{}/v1/credentials", addr.port())),
-        ),
-        (
-            "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE",
-            Some(token_path.to_str().unwrap()),
-        ),
-        ("AWS_REGION", Some("eu-west-1")),
-    ]);
+    let _env2 = container_env(addr, &token_path);
 
     let sdk_config = aws_config::load_defaults(aws_config::BehaviorVersion::latest()).await;
     let provider = sdk_config
@@ -206,19 +244,7 @@ async fn sdk_refreshes_after_expiration_without_restart() {
 #[tokio::test]
 async fn broker_serves_updated_credentials_without_restart() {
     let _lock = ENV_LOCK.lock().await;
-    let _env = EnvGuard::set(&[
-        ("AWS_ACCESS_KEY_ID", None),
-        ("AWS_SECRET_ACCESS_KEY", None),
-        ("AWS_SESSION_TOKEN", None),
-        ("AWS_PROFILE", None),
-        ("AWS_CONFIG_FILE", Some("/nonexistent/aws-config")),
-        (
-            "AWS_SHARED_CREDENTIALS_FILE",
-            Some("/nonexistent/aws-credentials"),
-        ),
-        ("AWS_EC2_METADATA_DISABLED", Some("true")),
-    ]);
-
+    let _env = clear_aws_env();
     let token_dir = tempfile::tempdir().unwrap();
     let token_path = token_dir.path().join("token");
     std::fs::write(&token_path, "contract-test-token").unwrap();
@@ -226,18 +252,7 @@ async fn broker_serves_updated_credentials_without_restart() {
     let now = time::OffsetDateTime::now_utc().unix_timestamp();
     let (addr, _shutdown, session) =
         start_broker("contract-test-token", test_credentials(now + 3600)).await;
-
-    let _env2 = EnvGuard::set(&[
-        (
-            "AWS_CONTAINER_CREDENTIALS_FULL_URI",
-            Some(&format!("http://127.0.0.1:{}/v1/credentials", addr.port())),
-        ),
-        (
-            "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE",
-            Some(token_path.to_str().unwrap()),
-        ),
-        ("AWS_REGION", Some("eu-west-1")),
-    ]);
+    let _env2 = container_env(addr, &token_path);
 
     let sdk_config = aws_config::load_defaults(aws_config::BehaviorVersion::latest()).await;
     let provider = sdk_config
@@ -266,4 +281,67 @@ async fn broker_serves_updated_credentials_without_restart() {
     let second = provider.provide_credentials().await.unwrap();
     assert_eq!(second.access_key_id(), "ASIASECOND");
     assert_eq!(second.secret_access_key(), "second-secret");
+}
+
+#[tokio::test]
+async fn sdk_receives_scoped_credentials_and_not_source() {
+    let _lock = ENV_LOCK.lock().await;
+    // Hostile ambient credentials must not influence the broker's scoper.
+    let _env = EnvGuard::set(&[
+        ("AWS_ACCESS_KEY_ID", Some("AMBIENT")),
+        ("AWS_SECRET_ACCESS_KEY", Some("ambient-secret")),
+        ("AWS_SESSION_TOKEN", Some("ambient-token")),
+        ("AWS_PROFILE", Some("default")),
+        ("AWS_CONFIG_FILE", Some("/nonexistent/aws-config")),
+        (
+            "AWS_SHARED_CREDENTIALS_FILE",
+            Some("/nonexistent/aws-credentials"),
+        ),
+        ("AWS_EC2_METADATA_DISABLED", Some("false")),
+    ]);
+
+    let token_dir = tempfile::tempdir().unwrap();
+    let token_path = token_dir.path().join("token");
+    std::fs::write(&token_path, "contract-test-token").unwrap();
+
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
+    let scoped = RoleCredentials {
+        access_key_id: "ASIASCOPED".into(),
+        secret_access_key: SecretString::new("scoped-secret"),
+        session_token: SecretString::new("scoped-token"),
+        expiration: now + 3600,
+        account_id: "123456789012".into(),
+        obtained_at: now,
+    };
+    let (addr, _shutdown, session) = start_broker_with_scoper(
+        "contract-test-token",
+        test_credentials(now + 3600),
+        Arc::new(ScopedMock {
+            delivered: scoped.clone(),
+        }),
+    )
+    .await;
+
+    // Drive the exact scope-and-store path used by refresh.
+    session
+        .scope_test_credentials(test_credentials(now + 3600))
+        .await
+        .unwrap();
+    assert_eq!(
+        session.credentials().await.unwrap().access_key_id,
+        "ASIASCOPED"
+    );
+
+    // Isolate the SDK container provider from ambient credentials.
+    let _env2 = container_env(addr, &token_path);
+    let sdk_config = aws_config::load_defaults(aws_config::BehaviorVersion::latest()).await;
+    let provider = sdk_config
+        .credentials_provider()
+        .expect("credentials provider");
+    let credentials = provider.provide_credentials().await.unwrap();
+
+    assert_eq!(credentials.access_key_id(), "ASIASCOPED");
+    assert_eq!(credentials.secret_access_key(), "scoped-secret");
+    assert_eq!(credentials.session_token(), Some("scoped-token"));
+    assert_ne!(credentials.access_key_id(), "AMBIENT");
 }

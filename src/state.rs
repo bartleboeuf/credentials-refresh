@@ -47,6 +47,8 @@ struct PlaintextState {
     refresh_token: String,
     access_token: String,
     access_token_expires_at: i64,
+    #[serde(default)]
+    scope_fingerprint: Option<String>,
 }
 
 impl From<&BrokerState> for PlaintextState {
@@ -61,6 +63,7 @@ impl From<&BrokerState> for PlaintextState {
             refresh_token: state.session.refresh_token.expose().to_owned(),
             access_token: state.session.access_token.expose().to_owned(),
             access_token_expires_at: state.session.access_token_expires_at,
+            scope_fingerprint: state.scope_fingerprint.clone(),
         }
     }
 }
@@ -81,6 +84,7 @@ impl PlaintextState {
                 sso_region: self.sso_region,
                 start_url: self.start_url,
             },
+            scope_fingerprint: self.scope_fingerprint,
         }
     }
 }
@@ -286,6 +290,7 @@ mod tests {
                 sso_region: "eu-west-1".into(),
                 start_url: "https://example.awsapps.com/start".into(),
             },
+            scope_fingerprint: None,
         };
         store.save(&state).unwrap();
         let loaded = store.load().unwrap();
@@ -313,6 +318,7 @@ mod tests {
                 sso_region: "eu-west-1".into(),
                 start_url: "https://example.awsapps.com/start".into(),
             },
+            scope_fingerprint: None,
         };
         store.save(&state).unwrap();
         let bytes = fs::read(store.state_path().unwrap()).unwrap();
@@ -343,6 +349,7 @@ mod tests {
                 sso_region: "eu-west-1".into(),
                 start_url: "https://example.awsapps.com/start".into(),
             },
+            scope_fingerprint: None,
         };
         store.save(&state).unwrap();
         let path = store.state_path().unwrap();
@@ -387,6 +394,7 @@ mod tests {
                 sso_region: "eu-west-1".into(),
                 start_url: "https://example.awsapps.com/start".into(),
             },
+            scope_fingerprint: None,
         };
 
         let writer = StateStore::new(dir.path().join("state"), &key_path);
@@ -426,6 +434,76 @@ mod tests {
         fs::write(&path, b"{}").unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
         assert!(matches!(store.load(), Err(StateError::Security(_))));
+    }
+
+    #[test]
+    fn scope_fingerprint_roundtrips_without_policy_material() {
+        let dir = tempfile::tempdir().unwrap();
+        let store =
+            StateStore::with_key(dir.path().join("state"), EncryptionKey::generate().unwrap());
+        let scope = crate::scoping::ScopeConfig {
+            mechanism: crate::scoping::ScopeMechanism::Scoped,
+            policy: Some(
+                crate::scoping::ScopePolicy::parse(
+                    r#"{"Version":"2012-10-17","Statement":{"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::secret-bucket/*"}}"#,
+                )
+                .unwrap(),
+            ),
+            sts_region: "eu-west-3".into(),
+            allow_global_sts: false,
+            duration_seconds: Some(900),
+        };
+        let state = BrokerState {
+            account_id: "123456789012".into(),
+            role_name: "ReadOnlyAccess".into(),
+            sso_region: "eu-west-3".into(),
+            start_url: "https://example.awsapps.com/start".into(),
+            session: SsoSession {
+                client_id: "client".into(),
+                client_secret: SecretString::new("secret"),
+                refresh_token: SecretString::new("refresh"),
+                access_token: SecretString::new("access"),
+                access_token_expires_at: 0,
+                sso_region: "eu-west-3".into(),
+                start_url: "https://example.awsapps.com/start".into(),
+            },
+            scope_fingerprint: Some(scope.fingerprint()),
+        };
+        store.save(&state).unwrap();
+        let loaded = store.load().unwrap();
+        assert_eq!(loaded.scope_fingerprint, state.scope_fingerprint);
+        let bytes = fs::read(store.state_path().unwrap()).unwrap();
+        let rendered = String::from_utf8_lossy(&bytes);
+        assert!(!rendered.contains("s3:GetObject"));
+        assert!(!rendered.contains("secret-bucket"));
+        assert!(!rendered.contains(&scope.fingerprint()));
+    }
+
+    #[test]
+    fn legacy_state_without_scope_fingerprint_loads() {
+        let dir = tempfile::tempdir().unwrap();
+        let store =
+            StateStore::with_key(dir.path().join("state"), EncryptionKey::generate().unwrap());
+        store.initialize(true).unwrap();
+        let path = store.state_path().unwrap();
+        let legacy = serde_json::json!({
+            "account_id": "123456789012",
+            "role_name": "ReadOnlyAccess",
+            "sso_region": "eu-west-1",
+            "start_url": "https://example.awsapps.com/start",
+            "client_id": "client",
+            "client_secret": "secret",
+            "refresh_token": "refresh",
+            "access_token": "access",
+            "access_token_expires_at": 0
+        });
+        let plaintext = serde_json::to_vec(&legacy).unwrap();
+        let sealed =
+            crate::encryption::seal(store.key().unwrap(), &plaintext, path_aad(&path)).unwrap();
+        crate::security::atomic_write_private(&path, &sealed).unwrap();
+        let loaded = store.load().unwrap();
+        assert_eq!(loaded.account_id, "123456789012");
+        assert!(loaded.scope_fingerprint.is_none());
     }
 
     #[test]

@@ -72,6 +72,12 @@ credentials through the AWS container credential provider protocol.
 - Token replay from a copied runtime volume while the broker is running with
   the same token.
 - Side-channel attacks against the broker process.
+- Permissions deliberately allowed by the configured scope-down policy; the
+  scope reduces but does not eliminate blast radius.
+- Services that do not support `GetScopedCredentials` credentials, and KMS
+  data-key caching in AWS services that do not include session-specific
+  context; a scope removal may not immediately invalidate already cached data
+  keys.
 
 ### State encryption boundary
 
@@ -100,6 +106,16 @@ encryption. Its purpose is to make a copied state volume alone useless.
 - Compiler-enforced panic policy in `Cargo.toml`.
 - `SecretString` redacts `Debug`/`Display`, zeroizes on drop, and refuses
   `Serialize`; plaintext state exists only in the encrypted envelope.
+- Optional scope-down uses STS `GetScopedCredentials` with the fresh
+  `GetRoleCredentials` credential as the explicit STS credentials provider;
+  the AWS default credential chain, environment credentials, and IMDS are never
+  consulted.
+- Scope-down is fail-closed: a missing, malformed, or rejected policy never
+  causes the unscoped source credential to be served. The source and scoped
+  credentials are validated against each other before caching.
+- The scope-down policy is broker-side configuration, never caller input, and
+  is read once into immutable memory. Its SHA-256 fingerprint is stored in the
+  encrypted state so `serve` rejects login/serve privilege drift.
 - AES-256-GCM with a random nonce per write and the absolute state path as
   associated data.
 - Atomic `0600` writes with `O_EXCL` temporary files; regular-file, ownership,

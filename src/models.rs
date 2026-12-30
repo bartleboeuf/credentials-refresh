@@ -99,6 +99,10 @@ pub struct BrokerState {
     pub sso_region: String,
     pub start_url: String,
     pub session: SsoSession,
+    /// Non-secret fingerprint of the scope configuration used at login.
+    /// Missing in state produced by v0.1.0.
+    #[serde(default)]
+    pub scope_fingerprint: Option<String>,
 }
 
 /// Short-lived role credentials served to the AWS SDK.
@@ -182,6 +186,7 @@ pub struct Status {
     pub credential_expiration: Option<String>,
     pub last_refresh: Option<String>,
     pub last_error: Option<String>,
+    pub scope: Option<crate::scoping::ScopeMetadata>,
 }
 
 /// Broker lifecycle states.

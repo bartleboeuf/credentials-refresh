@@ -34,6 +34,7 @@ pub mod hardening;
 pub mod identity_center;
 pub mod logging;
 pub mod models;
+pub mod scoping;
 pub mod security;
 pub mod server;
 pub mod session;

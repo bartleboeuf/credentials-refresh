@@ -235,6 +235,12 @@ docker compose up
 ```
 
 - The broker applies process hardening, loads its encryption key, and decrypts the persisted SSO session.
+- The broker validates the scope configuration before any OIDC/SSO call. With
+  `scope_mode=none`, behavior is unchanged. With `scope_mode=scoped`, the
+  broker obtains source credentials through `GetRoleCredentials`, calls
+  `GetScopedCredentials` with the source session as the explicit credential
+  provider, validates the scoped response, and caches only the delivered
+  credential.
 - The broker starts and ensures valid role credentials are available.
 - Its health check becomes healthy only when credentials can be served.
 - The application starts after the broker is healthy.
@@ -294,6 +300,12 @@ docker compose run --rm credentials-broker logout
 | FR-28 | Emit one structured `credential_access` audit event per `/v1/credentials` request without secret material. |
 | FR-29 | Support endpoint-token modes `0600`, `0640`, and `0644`, with runtime directories `0700`, `0750`, and `0755` respectively. |
 | FR-30 | Reject duplicate and comma-separated `Authorization` headers. |
+| FR-31 | Optionally scope down delivered credentials with STS `GetScopedCredentials` using a broker-side inline policy, preserving the source identity and never extending its expiration. |
+| FR-32 | Construct STS clients only with the fresh `GetRoleCredentials` credential for the refresh; never use the AWS SDK default chain, environment credentials, IMDS, or a broker-created static credential. |
+| FR-33 | Fail closed on scope-down failure: never serve the unscoped source credential; return `503 ScopeUnavailable` and mark the lifecycle `DEGRADED`. |
+| FR-34 | Validate scope policy, file safety, endpoint, and IAM-dependent preflight at `login` and `serve` startup; a bad local configuration performs no AWS calls. |
+| FR-35 | Persist only a non-secret scope fingerprint and reject `serve` when the scope configuration differs from the one validated at `login`. |
+| FR-36 | Expose only non-secret scope metadata in `/v1/status`, CLI `status`, and audit events; never log the policy body, source credential, or scoped session token. |
 
 ---
 
@@ -810,6 +822,7 @@ src/
   sso_oidc.rs
   aws_cli_import.rs
   identity_center.rs
+  scoping.rs
   session.rs
   credentials.rs
   server.rs
@@ -832,6 +845,9 @@ tests/
 - Prefer the AWS SDK for Rust for AWS API models and protocol handling:
   - `aws-sdk-ssooidc` for `RegisterClient`, `StartDeviceAuthorization`, and `CreateToken`.
   - `aws-sdk-sso` for `GetRoleCredentials`, `ListAccounts`, and `ListAccountRoles`.
+  - `aws-sdk-sts` for `GetScopedCredentials`, `GetCallerIdentity`, and the
+    optional `verify-scope` preflight. STS clients are built with an explicit
+    regional endpoint and the fresh source credential as provider.
   - `aws-config` only where useful for shared configuration primitives; the broker must not accidentally use its ambient credential chain for its own AWS calls.
 - Use `tokio` for async runtime/scheduling, `hyper` or a similarly minimal HTTP stack for the loopback server, `rustls` for TLS, `serde`/`serde_json` for state and API payloads, `tracing` with a redacting subscriber for logs, `clap` for CLI parsing, and `zeroize`/`secrecy` for secret memory handling.
 - Use `aws-lc-rs` for AES-256-GCM state encryption and `nix` safe wrappers for process hardening.
@@ -849,6 +865,7 @@ tests/
 | `sso_oidc.rs` | Client registration, device authorization, token polling, token refresh. |
 | `aws_cli_import.rs` | Resolve one AWS CLI profile and read only its SSO cache entry from a read-only mount. |
 | `identity_center.rs` | Account/role discovery and `GetRoleCredentials`. |
+| `scoping.rs` | Scope policy parsing/validation/hashing, explicit source-credential STS client factory, `GetScopedCredentials`, response validation, scope fingerprint. |
 | `session.rs` | SSO session state machine, encrypted persistence, single-flight refresh coordination. |
 | `credentials.rs` | Role-credential cache, expiration checks, refresh scheduler and backoff. |
 | `server.rs` | Loopback HTTP server, authentication, Host validation, endpoints, audit events. |
@@ -1135,10 +1152,11 @@ Release gate: any failure of a security invariant, secret-leakage test, authenti
 
 ## 16. References
 
-- AWS SDK for Rust crates: `aws-sdk-ssooidc` (`RegisterClient`, `StartDeviceAuthorization`, `CreateToken`), `aws-sdk-sso` (`GetRoleCredentials`, `ListAccounts`, `ListAccountRoles`), and `aws-config`.
+- AWS SDK for Rust crates: `aws-sdk-ssooidc` (`RegisterClient`, `StartDeviceAuthorization`, `CreateToken`), `aws-sdk-sso` (`GetRoleCredentials`, `ListAccounts`, `ListAccountRoles`), `aws-sdk-sts` (`GetScopedCredentials`, `GetCallerIdentity`), and `aws-config`.
 - AWS SDK for Rust `aws-config` ECS/container provider documentation: default-chain membership, `AWS_CONTAINER_CREDENTIALS_FULL_URI`, loopback URL requirement, `AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE`.
 - AWS SDK container credential provider environment variables: `AWS_CONTAINER_CREDENTIALS_FULL_URI`, `AWS_CONTAINER_CREDENTIALS_RELATIVE_URI`, `AWS_CONTAINER_AUTHORIZATION_TOKEN`, `AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE`.
 - AWS CLI IAM Identity Center configuration: modern `sso-session` token cache under `~/.aws/sso/cache/`; legacy non-refreshable configuration is not supported for automated refresh.
 - IAM Identity Center OIDC API: `RegisterClient`, `StartDeviceAuthorization`, `CreateToken` (device-code and refresh-token grants).
 - IAM Identity Center portal API: `GetRoleCredentials`, `ListAccounts`, `ListAccountRoles`.
+- AWS STS `GetScopedCredentials`: regional only, temporary source credentials only, scope-down policy intersection, source-session expiration upper bound, and explicit `sts:GetScopedCredentials` IAM authorization.
 - AWS guidance: use temporary credentials and least-privilege permission sets; use Lambda execution roles, ECS task roles, EKS Pod Identity, or IRSA in AWS environments.

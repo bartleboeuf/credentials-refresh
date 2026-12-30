@@ -8,14 +8,15 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use clap::{Parser, Subcommand};
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
 use crate::aws_cli_import::AwsCliImporter;
-use crate::config::{Config, ServeArgs};
+use crate::config::{Config, ScopeArgs, ServeArgs};
 use crate::credentials::CredentialRefresher;
+use crate::scoping::{CredentialScoper, ScopeDown};
 use crate::security::{SecurityError, generate_endpoint_token};
 use crate::server::{self, Server};
-use crate::session::SessionManager;
+use crate::session::{SessionError, SessionManager};
 use crate::sso_oidc::SsoOidcClient;
 use crate::state::StateStore;
 
@@ -45,6 +46,8 @@ pub enum Command {
     Logout(LogoutArgs),
     /// Exit 0 if the broker can serve credentials, non-zero otherwise.
     Healthcheck(HealthcheckArgs),
+    /// Verify a scope-down policy against the enrolled session.
+    VerifyScope(VerifyScopeArgs),
 }
 
 #[derive(Debug, clap::Args)]
@@ -104,6 +107,9 @@ pub struct LoginArgs {
         default_value = crate::encryption::DEFAULT_KEY_FILE
     )]
     pub key_file: PathBuf,
+
+    #[command(flatten)]
+    pub scope: ScopeArgs,
 }
 
 #[derive(Debug, clap::Args)]
@@ -127,6 +133,33 @@ pub struct StatusArgs {
         default_value = crate::encryption::DEFAULT_KEY_FILE
     )]
     pub key_file: PathBuf,
+
+    /// Effective scope configuration, needed to report scope metadata.
+    #[command(flatten)]
+    pub scope: ScopeArgs,
+}
+
+#[derive(Debug, clap::Args)]
+pub struct VerifyScopeArgs {
+    /// State directory.
+    #[arg(
+        long,
+        env = "CREDENTIALS_REFRESH_STATE_DIR",
+        default_value = "/var/lib/credentials-refresh"
+    )]
+    pub state_dir: PathBuf,
+
+    /// State encryption key.
+    #[arg(
+        long,
+        env = "CREDENTIALS_REFRESH_KEY_FILE",
+        default_value = crate::encryption::DEFAULT_KEY_FILE
+    )]
+    pub key_file: PathBuf,
+
+    /// Scope configuration to verify against the enrolled session.
+    #[command(flatten)]
+    pub scope: ScopeArgs,
 }
 
 #[derive(Debug, clap::Args)]
@@ -168,6 +201,7 @@ pub async fn run(cli: Cli) -> Result<(), CliError> {
         Command::Status(args) => status(args).await,
         Command::Logout(args) => logout(args).await,
         Command::Healthcheck(args) => healthcheck(args).await,
+        Command::VerifyScope(args) => verify_scope(args).await,
     }
 }
 
@@ -190,6 +224,11 @@ fn init_key(key_file: &std::path::Path) -> Result<(), CliError> {
 }
 
 async fn login(args: LoginArgs) -> Result<(), CliError> {
+    // Fail on local scope configuration before any OIDC/SSO network call.
+    args.scope
+        .validate_local(args.sso_region.as_deref().unwrap_or_default())
+        .map_err(CliError::Config)?;
+
     let store = StateStore::new(&args.state_dir, &args.key_file);
     store.initialize(true)?;
 
@@ -246,8 +285,14 @@ async fn login(args: LoginArgs) -> Result<(), CliError> {
         .role_name
         .or(profile_role)
         .ok_or_else(|| CliError::Invalid("role name is required (use --role-name)".into()))?;
+    let scope = args.scope.resolve(&sso_region).map_err(CliError::Config)?;
 
-    let manager = SessionManager::new(store, &sso_region, &start_url);
+    let manager = SessionManager::new(
+        store,
+        &sso_region,
+        &start_url,
+        Arc::new(CredentialScoper::new(scope.clone())),
+    );
     if let Err(err) = manager
         .install_session(
             session,
@@ -255,6 +300,7 @@ async fn login(args: LoginArgs) -> Result<(), CliError> {
             role_name.clone(),
             sso_region,
             start_url,
+            Some(scope.fingerprint()),
         )
         .await
     {
@@ -263,7 +309,10 @@ async fn login(args: LoginArgs) -> Result<(), CliError> {
         return Err(err.into());
     }
 
-    println!("Enrolled account {account_id} with role {role_name}.");
+    println!(
+        "Enrolled account {account_id} with role {role_name} (scope: {}).",
+        scope.mechanism.as_str()
+    );
     Ok(())
 }
 
@@ -280,9 +329,21 @@ async fn serve(args: ServeArgs) -> Result<(), CliError> {
     })?;
     config.apply_stored(&stored);
     config.validate_for_serve()?;
+    verify_scope_fingerprint(&stored, &config.scope)?;
 
-    let session = SessionManager::new(state_store, &config.sso_region, &config.start_url);
-    session.initialize().await?;
+    let scoper: Arc<dyn ScopeDown> = Arc::new(CredentialScoper::new(config.scope.clone()));
+    let session = SessionManager::new(state_store, &config.sso_region, &config.start_url, scoper);
+    match session.initialize().await {
+        Ok(()) => {}
+        Err(err) if should_continue_after_init_error(&err) => {
+            // Local configuration and the login fingerprint are valid, but the
+            // initial scope-down failed. Keep the broker alive so health and
+            // the credential endpoint fail closed with 503 ScopeUnavailable
+            // while the refresh loop backs off and retries.
+            warn!(error = %err, "initial scope-down failed; serving no credentials");
+        }
+        Err(err) => return Err(err.into()),
+    }
 
     // Per-startup endpoint token. The access level is an explicit choice:
     // 0600 private, 0640 group-shared, 0644 world-readable (fallback only).
@@ -339,6 +400,77 @@ fn join_error_reason(result: &Result<(), tokio::task::JoinError>) -> String {
     }
 }
 
+fn should_continue_after_init_error(err: &SessionError) -> bool {
+    matches!(err, SessionError::Scope(_))
+}
+
+fn verify_scope_fingerprint(
+    stored: &crate::models::BrokerState,
+    scope: &crate::scoping::ScopeConfig,
+) -> Result<(), CliError> {
+    match (&stored.scope_fingerprint, scope.is_enabled()) {
+        (Some(expected), _) if *expected == scope.fingerprint() => Ok(()),
+        (Some(_), _) => Err(CliError::Invalid(
+            "scope configuration differs from login; re-run `login` with the same scope settings"
+                .into(),
+        )),
+        (None, true) => Err(CliError::Invalid(
+            "scope configuration was not validated at login; re-run `login` with the same scope settings"
+                .into(),
+        )),
+        (None, false) => {
+            info!("state has no scope fingerprint; allowing scope_mode=none migration");
+            Ok(())
+        }
+    }
+}
+
+async fn verify_scope(args: VerifyScopeArgs) -> Result<(), CliError> {
+    let store = StateStore::new(&args.state_dir, &args.key_file);
+    let state = store.load()?;
+    let scope = args
+        .scope
+        .resolve(&state.sso_region)
+        .map_err(CliError::Config)?;
+    verify_scope_fingerprint(&state, &scope)?;
+    if !scope.is_enabled() {
+        return Err(CliError::Invalid(
+            "verify-scope requires --scope-mode scoped".into(),
+        ));
+    }
+    scope.validate().map_err(CliError::Scope)?;
+    let scoper = CredentialScoper::new(scope.clone());
+    let identity = crate::identity_center::IdentityCenterClient::new(&state.sso_region);
+    let source = identity
+        .get_role_credentials(&state.session, &state.account_id, &state.role_name)
+        .await?;
+    let delivered = scoper.scope(&source).await.map_err(CliError::Scope)?;
+    let caller = scoper
+        .verify_usable(&delivered)
+        .await
+        .map_err(CliError::Scope)?;
+    if caller.account != state.account_id || caller.arn.is_empty() {
+        return Err(CliError::Invalid(
+            "scoped credential identity does not match the configured account".into(),
+        ));
+    }
+    let metadata = scope.metadata();
+    println!(
+        "Scope verified: mode={} policy_sha256={} policy_bytes={} sts_region={}",
+        metadata.mode,
+        metadata.policy_sha256.as_deref().unwrap_or("none"),
+        metadata.policy_bytes.unwrap_or_default(),
+        metadata.sts_region
+    );
+    println!(
+        "Scoped identity: account={} arn={} expires_at={}",
+        caller.account,
+        caller.arn,
+        format_utc_timestamp(delivered.expiration)
+    );
+    Ok(())
+}
+
 #[allow(
     clippy::unused_async,
     reason = "command dispatch is uniformly async; status has no awaits"
@@ -346,6 +478,11 @@ fn join_error_reason(result: &Result<(), tokio::task::JoinError>) -> String {
 async fn status(args: StatusArgs) -> Result<(), CliError> {
     let store = StateStore::new(&args.state_dir, &args.key_file);
     let state = store.load()?;
+    let scope = args
+        .scope
+        .resolve(&state.sso_region)
+        .map_err(CliError::Config)?;
+    let scope_metadata = scope.metadata_for_server();
     if args.json {
         let output = serde_json::json!({
             "account_id": state.account_id,
@@ -355,6 +492,7 @@ async fn status(args: StatusArgs) -> Result<(), CliError> {
             "access_token_expires_at": format_utc_timestamp(
                 state.session.access_token_expires_at
             ),
+            "scope": scope_metadata,
             "state": "ENROLLED",
         });
         println!("{}", serde_json::to_string_pretty(&output)?);
@@ -367,6 +505,14 @@ async fn status(args: StatusArgs) -> Result<(), CliError> {
             "SSO access token expires at: {}",
             format_utc_timestamp(state.session.access_token_expires_at)
         );
+        if let Some(scope) = scope_metadata {
+            println!(
+                "Scope: {} (policy {}, {} bytes)",
+                scope.mode,
+                scope.policy_sha256.as_deref().unwrap_or("none"),
+                scope.policy_bytes.unwrap_or_default()
+            );
+        }
     }
     Ok(())
 }
@@ -469,6 +615,8 @@ pub enum CliError {
     Session(#[from] crate::session::SessionError),
     #[error("config error: {0}")]
     Config(#[from] crate::config::ConfigError),
+    #[error("scope error: {0}")]
+    Scope(#[from] crate::scoping::ScopeError),
     #[error("state encryption error: {0}")]
     Encryption(#[from] crate::encryption::EncryptionError),
     #[error("security error: {0}")]
@@ -517,5 +665,15 @@ mod tests {
         assert_eq!(format_utc_timestamp(0), "1970-01-01T00:00:00Z");
         // Out-of-range values fall back to the integer representation.
         assert_eq!(format_utc_timestamp(i64::MAX), i64::MAX.to_string());
+    }
+
+    #[test]
+    fn first_fill_scope_failure_keeps_broker_alive() {
+        assert!(should_continue_after_init_error(&SessionError::Scope(
+            crate::scoping::ScopeError::Expired
+        )));
+        assert!(!should_continue_after_init_error(
+            &SessionError::ReauthRequired
+        ));
     }
 }
