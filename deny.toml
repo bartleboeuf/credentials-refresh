@@ -34,8 +34,7 @@ multiple-versions = "warn"
 wildcards = "deny"
 allow = []
 deny = [
-  { name = "openssl", reason = "use rustls via the AWS SDK"
-  },
+        { name = "openssl", reason = "use rustls via the AWS SDK" },
 ]
 
 [sources]

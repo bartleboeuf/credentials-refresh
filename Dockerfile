@@ -8,7 +8,7 @@
 ARG RUST_VERSION=1.100.1
 
 # Pinned by digest for supply-chain integrity. Update deliberately.
-FROM rust:1.100.1-bookworm@sha256:49b7b30d7c9511319995d1d5f6ad7a1859588064d6d8cb67dac487c548d71d86 AS builder
+FROM rust:1.100.1-bookworm@sha256:ee8a3230f0354f37138a93947f3e75893448215e160623e125340aa2da114b1d AS builder
 
 # Install build dependencies. The optional CA secret is mounted only for this
 # step; it is never copied into the runtime image.
@@ -71,7 +71,7 @@ COPY LICENSE THIRD-PARTY-LICENSES.md /runtime/rootfs/usr/share/doc/credentials-r
 # Distroless glibc runtime: no shell, no package manager, no Python, no Rust.
 # It contains only the shared libraries and CA certificates required to run
 # the broker. The broker binary is the only application artifact copied.
-FROM gcr.io/distroless/cc-debian13@sha256:e8343d4a7da8bb210df0c3ea29de38bbadbba6c773bed0cd8bde506fca3a5c44 AS runtime
+FROM gcr.io/distroless/cc-debian13@sha256:d3060f1f46d2e4b2e11b5dfc1244df4402ec9f3e3cc2ecca5eae6bd1ee76890a AS runtime
 
 COPY --from=builder /runtime/rootfs/ /
 
