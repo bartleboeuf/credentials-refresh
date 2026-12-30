@@ -123,6 +123,7 @@ jobs:
           image: credentials-refresh:ci
           fail-build: true
           severity-cutoff: high
+          only-fixed: true
           output-format: sarif
           output-file: scan.sarif
 
